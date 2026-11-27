@@ -137,8 +137,10 @@ is deterministic for a payment and its outcome). Duplicates are possible in thes
 - the relay publishes, then fails before marking the row: the event is published again.
 
 The gateway is called under a row lock (`SELECT ... FOR UPDATE`), so duplicate messages processed in parallel
-call it once. If the database fails between the gateway call and the commit, the transaction rolls back and the
-gateway is called again on retry. Only a real gateway with idempotency by `idempotency_key` can close that
+call it once. If the handler is interrupted between the gateway call and the commit, the transaction rolls back
+and the gateway is called again on redelivery. A database failure does this, and so does a consumer crash or a
+lost broker connection, which cancels the handlers in flight (seen in the load run below on a RabbitMQ
+restart). Only a real gateway with idempotency by `idempotency_key` can close that
 window; the emulator accepts the key but does not deduplicate.
 
 Duplicates of one event inside a single consumer process are serialised by an in-process lock per
@@ -212,7 +214,43 @@ stack. `uv run pytest` skips `e2e`.
 
 ## Load test
 
-Artifacts only; no numbers are published here yet.
+Measured on 2026-11-27 on one laptop (22 cores, 30 GB RAM), the whole stack in Docker Compose, locust on the
+same machine. These are numbers from one run each, not a benchmark.
+
+**Correctness under load and failures.** The gateway delay is shortened so the queue drains in seconds; the
+sink fails 30% of webhooks. 50 users for 60 s; RabbitMQ is restarted at 20 s, the consumer is killed and
+started again at 40 s.
+
+```
+SINK_FAIL_RATE=0.3 GATEWAY_MIN_DELAY_S=0 GATEWAY_MAX_DELAY_S=0.1 docker compose --profile loadtest up -d --build --wait
+LOADTEST_RUN_ID=run2 LOADTEST_KEYS_FILE=keys.jsonl uv run locust -f loadtest/locustfile.py \
+  --host http://localhost:8000 --headless -u 50 -r 10 -t 60s
+# meanwhile: at 20 s `docker compose restart rabbitmq`; at 40 s `docker compose kill consumer && docker compose start consumer`
+```
+
+| what | result |
+|---|---|
+| `POST /api/v1/payments` | 9372 requests, 0 failures, 156 req/s, median 8 ms, p95 21 ms, p99 38 ms |
+| drained | 6 s after locust stopped |
+| reconcile 1-5, 7 | OK: 8619 payments, 0 pending, outbox fully published, 8417 delivered, 202 in the DLQ (2.3%, expected about 2.7%) |
+| reconcile 6 | 3 payments charged twice, all at the RabbitMQ restart (see Delivery semantics) |
+| webhooks | 3 payments got two successful webhooks, all at the consumer kill (2xx received, process killed before the mark) |
+
+The API kept answering while RabbitMQ was down: it does not talk to the broker. The relay and the consumer
+reconnected by themselves (no container restarts).
+
+**Concurrency.** Real gateway delay (2-5 s), 40 payments queued while the consumer is stopped, then the
+consumer is started; time until every webhook is delivered.
+
+| `CONSUMER_PREFETCH` | time | payments per second |
+|---|---|---|
+| 1 | 142.3 s | 0.28 |
+| 16 | 12.3 s | 3.25 |
+
+At prefetch 16 the figure includes the consumer start and a partial last wave (16 + 16 + 8), so it is below the
+16 / 3.5 estimate.
+
+To run it yourself:
 
 ```
 SINK_FAIL_RATE=0.3 docker compose --profile loadtest up -d --build --wait

@@ -1,6 +1,9 @@
 x-app: &app
   build: .
   restart: unless-stopped
+  # Explicit: reconcile reads the consumer log, and a journald default may rate-limit and drop lines.
+  logging:
+    driver: json-file
   environment: &env
     DATABASE_URL: postgresql+asyncpg://payments:${POSTGRES_PASSWORD:-payments}@postgres:5432/payments
     RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
