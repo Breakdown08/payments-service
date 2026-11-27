@@ -142,8 +142,16 @@ gateway is called again on retry. Only a real gateway with idempotency by `idemp
 window; the emulator accepts the key but does not deduplicate.
 
 Duplicates of one event inside a single consumer process are serialised by an in-process lock per
-`payment_id`, so the second one finds the delivery done and sends nothing. Between several consumer processes
-the row lock only protects the gateway call; a duplicate webhook is possible there (see the windows above).
+`payment_id`, so the second one finds the delivery done and sends nothing.
+
+**Known limit: one consumer process.** The task asks for a single consumer, and the service relies on it.
+With several consumer processes the row lock still keeps the gateway call single, but it is released once
+the outcome is committed. A duplicate handled by another process can then pass the check before the first
+one commits `webhook_delivered_at`, and the webhook is sent twice. `tests/test_known_limits.py` reproduces
+this deterministically and is kept as a strict `xfail`: it shows the gap and fails loudly once the gap is
+closed. Closing it means holding the row lock through the webhook as well (a second short transaction:
+`SELECT ... FOR UPDATE`, check `webhook_delivered_at`, send, mark, commit); it needs no extra connections,
+only keeps the row locked for the duration of the HTTP call.
 
 A gateway decline is a business outcome: status `failed`, webhook is sent, no retry.
 
