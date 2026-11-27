@@ -137,10 +137,11 @@ is deterministic for a payment and its outcome). Duplicates are possible in thes
 - the relay publishes, then fails before marking the row: the event is published again.
 
 The gateway is called under a row lock (`SELECT ... FOR UPDATE`), so duplicate messages processed in parallel
-call it once. If the handler is interrupted between the gateway call and the commit, the transaction rolls back
-and the gateway is called again on redelivery. A database failure does this, and so does a consumer crash or a
-lost broker connection, which cancels the handlers in flight (seen in the load run below on a RabbitMQ
-restart). Only a real gateway with idempotency by `idempotency_key` can close that
+call it once. A lost broker connection cancels the handlers in flight; the settle step is shielded from that
+cancellation, so a handler that has already called the gateway still commits the outcome and the redelivery
+finds it final. If the database fails or the consumer process dies between the gateway call and the commit,
+the transaction rolls back and the gateway is called again on redelivery (seen in the load run below on the
+consumer kill). Only a real gateway with idempotency by `idempotency_key` can close that
 window; the emulator accepts the key but does not deduplicate.
 
 Duplicates of one event inside a single consumer process are serialised by an in-process lock per
@@ -223,18 +224,22 @@ started again at 40 s.
 
 ```
 SINK_FAIL_RATE=0.3 GATEWAY_MIN_DELAY_S=0 GATEWAY_MAX_DELAY_S=0.1 docker compose --profile loadtest up -d --build --wait
-LOADTEST_RUN_ID=run2 LOADTEST_KEYS_FILE=keys.jsonl uv run locust -f loadtest/locustfile.py \
+LOADTEST_RUN_ID=run3 LOADTEST_KEYS_FILE=keys.jsonl uv run locust -f loadtest/locustfile.py \
   --host http://localhost:8000 --headless -u 50 -r 10 -t 60s
 # meanwhile: at 20 s `docker compose restart rabbitmq`; at 40 s `docker compose kill consumer && docker compose start consumer`
 ```
 
 | what | result |
 |---|---|
-| `POST /api/v1/payments` | 9372 requests, 0 failures, 156 req/s, median 8 ms, p95 21 ms, p99 38 ms |
-| drained | 6 s after locust stopped |
-| reconcile 1-5, 7 | OK: 8619 payments, 0 pending, outbox fully published, 8417 delivered, 202 in the DLQ (2.3%, expected about 2.7%) |
-| reconcile 6 | 3 payments charged twice, all at the RabbitMQ restart (see Delivery semantics) |
-| webhooks | 3 payments got two successful webhooks, all at the consumer kill (2xx received, process killed before the mark) |
+| `POST /api/v1/payments` | 9290 requests, 0 failures, 156 req/s, median 9 ms, p95 22 ms, p99 38 ms |
+| drained | 4 s after locust stopped |
+| reconcile 1-5, 7 | OK: 8562 payments, 0 pending, outbox fully published, 8343 delivered, 219 in the DLQ (2.6%, expected about 2.7%) |
+| reconcile 6 | 13 payments charged twice, all at the consumer kill (killed between the gateway call and the commit); none at the RabbitMQ restart |
+| webhooks | 1 payment got two successful webhooks, at the consumer kill (2xx received, process killed before the mark) |
+
+Before the settle step was shielded, the same run had 3 payments charged twice at the RabbitMQ restart. How
+many duplicates a kill produces depends on how many handlers are mid-flight at that moment (up to the
+prefetch).
 
 The API kept answering while RabbitMQ was down: it does not talk to the broker. The relay and the consumer
 reconnected by themselves (no container restarts).

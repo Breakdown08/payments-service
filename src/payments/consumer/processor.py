@@ -62,7 +62,9 @@ class PaymentProcessor:
                 del self.locks[event.payment_id]
 
     async def process(self, event: PaymentCreatedEvent) -> ProcessResult:
-        snapshot: PaymentSnapshot | None = await self.settle(event.payment_id)
+        # A lost broker connection cancels in-flight handlers. Shielded, a settle that has already called the
+        # gateway still commits the outcome, so the redelivery finds it final instead of charging again.
+        snapshot: PaymentSnapshot | None = await asyncio.shield(self.settle(event.payment_id))
         if snapshot is None:
             return ProcessResult.ALREADY_DELIVERED
         await self.notify(snapshot)
