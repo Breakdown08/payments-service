@@ -1,0 +1,238 @@
+# payments-service
+
+Asynchronous payment processing. The API accepts a payment and, in the same database transaction, writes an
+event to an outbox table. A relay publishes the event to RabbitMQ. A consumer emulates a payment gateway,
+stores the outcome and sends a webhook to the client. Technical failures are retried through TTL queues;
+after 3 attempts the message goes to a dead-letter queue (DLQ).
+
+## Architecture
+
+```
+client --POST--> API --(one transaction)--> payments + outbox  (PostgreSQL)
+                                                  |
+                                    relay (SELECT ... FOR UPDATE SKIP LOCKED)
+                                                  | publish with confirm
+                                                  v
+                                       RabbitMQ  payments.new
+                                                  |
+                                              consumer --> gateway emulator
+                                                  |        status saved in PostgreSQL
+                                                  +--> webhook POST to the client
+                     failure: payments.new.retry.N (TTL) --> payments.new ... --> payments.new.dlq
+```
+
+Services in `compose.yaml`: `postgres`, `rabbitmq`, `migrate` (runs `alembic upgrade head`, then exits),
+`api`, `relay`, `consumer`, and `webhook-sink` (profiles `e2e`, `loadtest`).
+
+Beyond the four services the task names, three are added on purpose. `relay` is a separate process so it does
+not depend on the number of uvicorn workers, an API restart does not interrupt it, and several instances are
+safe thanks to `SKIP LOCKED`; the API does not depend on RabbitMQ at all. `migrate` makes the schema exist
+before any service starts. `webhook-sink` is a receiver for the end-to-end test and load runs.
+
+## Quick start
+
+Needs Docker with Compose and, for tests, [uv](https://docs.astral.sh/uv/).
+
+```
+cp .env.example .env
+docker compose --profile e2e up -d --build --wait
+```
+
+The API is on `localhost:8000`, the webhook sink on `localhost:8080`, the RabbitMQ management UI on
+`localhost:15672` (`guest` / `guest`). `.env` is optional: every variable has the same default in compose.
+
+Examples (the gateway takes 2-5 s, so the status is `pending` at first):
+
+```
+# create a payment: 202, Location header, status pending
+curl -i -X POST localhost:8000/api/v1/payments \
+  -H 'X-API-Key: dev-api-key' -H 'Idempotency-Key: demo-1' -H 'Content-Type: application/json' \
+  -d '{"amount":"100.50","currency":"RUB","description":"Order 42","metadata":{"order_id":42},"webhook_url":"http://webhook-sink:8080/webhook"}'
+
+# same key, same body: 202 with the same payment_id and the current status
+curl -i -X POST localhost:8000/api/v1/payments \
+  -H 'X-API-Key: dev-api-key' -H 'Idempotency-Key: demo-1' -H 'Content-Type: application/json' \
+  -d '{"amount":"100.50","currency":"RUB","description":"Order 42","metadata":{"order_id":42},"webhook_url":"http://webhook-sink:8080/webhook"}'
+
+# same key, different body: 422 idempotency_key_reused
+curl -i -X POST localhost:8000/api/v1/payments \
+  -H 'X-API-Key: dev-api-key' -H 'Idempotency-Key: demo-1' -H 'Content-Type: application/json' \
+  -d '{"amount":"200.00","currency":"RUB","description":"Order 42","metadata":{"order_id":42},"webhook_url":"http://webhook-sink:8080/webhook"}'
+
+# read it back (use the payment_id from the first response)
+curl localhost:8000/api/v1/payments/<payment_id> -H 'X-API-Key: dev-api-key'
+
+# what the webhook receiver got
+curl localhost:8080/deliveries
+```
+
+Stop and wipe: `docker compose --profile e2e down -v`.
+
+## API
+
+`/api/v1/*` needs the `X-API-Key` header (a single static key). `/docs` and `/openapi.json` need no key.
+
+| request | response |
+|---|---|
+| `POST /api/v1/payments` | `202` accepted, `Location: /api/v1/payments/{id}`, body `{payment_id, status, created_at}` |
+| | `400` missing or malformed `Idempotency-Key` (1-255 visible ASCII characters) |
+| | `401` missing or wrong `X-API-Key` |
+| | `422` invalid body, or `idempotency_key_reused` (see Idempotency) |
+| `GET /api/v1/payments/{id}` | `200` payment, `404` unknown id, `401`, `422` id is not a UUID |
+
+Checks run in the order 401, 400, 422.
+
+Body of `POST`: `amount`, `currency` (`RUB`, `USD`, `EUR`, case sensitive), `description` (1-1000 chars),
+`metadata` (object, optional), `webhook_url` (`http` or `https`); unknown fields are rejected.
+`amount` is a string such as `"100.50"` (canonical form) or a JSON number; it must be positive, with at most 13
+digits before the point and 2 after. A number is accepted only inside those limits, because a float keeps
+15 significant digits exactly. `"1e2"`, `"NaN"`, `1.005` give `422`. Amounts in responses are always strings
+with two decimals.
+
+## RabbitMQ topology
+
+All exchanges are `direct` and durable; all queues are classic and durable.
+
+| exchange | purpose |
+|---|---|
+| `payments` | main: relay publishes here; retry queues dead-letter here |
+| `payments.retry` | the handler publishes here to retry |
+| `payments.dlx` | dead letters |
+
+| queue | binding (exchange / routing key) | arguments |
+|---|---|---|
+| `payments.new` | `payments` / `payments.new` | `x-dead-letter-exchange=payments.dlx`, `x-dead-letter-routing-key=payments.new.dlq` |
+| `payments.new.retry.{n}`, n = 1..`MAX_ATTEMPTS`-1 | `payments.retry` / `payments.new.retry.{n}` | `x-message-ttl=RETRY_BASE_DELAY_MS * 2^(n-1)`, `x-dead-letter-exchange=payments`, `x-dead-letter-routing-key=payments.new` |
+| `payments.new.dlq` | `payments.dlx` / `payments.new.dlq` | none |
+
+Retry queues have no consumers: a message waits for its TTL and is dead-lettered back to `payments.new`. There
+is one queue per attempt because with one shared queue and per-message TTL, messages expire only at the head of
+the queue. With the defaults the delays are 1 s and 2 s.
+
+If you change `RETRY_BASE_DELAY_MS` on a running RabbitMQ, delete the retry queues first, otherwise the
+redeclaration fails with `PRECONDITION_FAILED` (`x-message-ttl` differs).
+
+## Idempotency
+
+`Idempotency-Key` is required. The service stores `sha256` of the canonical request body (amount normalised to
+two decimals, sorted keys, no whitespace) next to the key. The insert is
+`INSERT ... ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`, so concurrent requests with one key create
+one payment. On conflict the stored hash is compared:
+
+- same hash: `202` with the same `payment_id`, the original `created_at` and the current status;
+- different hash: `422` with `{"detail": {"code": "idempotency_key_reused", "message": ...}}`. This follows the
+  IETF draft "The Idempotency-Key HTTP Header Field", which reserves 409 for a request that is still running.
+
+Keys are global and kept forever.
+
+## Delivery semantics
+
+The pipeline is **at-least-once**. Clients should deduplicate webhooks by `payment_id` (or `event_id`, which
+is deterministic for a payment and its outcome). Duplicates are possible in these windows:
+
+- the process dies after the webhook got a 2xx and before `webhook_delivered_at` is committed;
+- the webhook was accepted but the response timed out;
+- the process dies between the broker confirm and the ack in a retry/DLQ publication: the message is then in
+  the retry queue and also redelivered to `payments.new` (the consumer is idempotent, so this is harmless);
+- the relay publishes, then fails before marking the row: the event is published again.
+
+The gateway is called under a row lock (`SELECT ... FOR UPDATE`), so duplicate messages processed in parallel
+call it once. If the database fails between the gateway call and the commit, the transaction rolls back and the
+gateway is called again on retry. Only a real gateway with idempotency by `idempotency_key` can close that
+window; the emulator accepts the key but does not deduplicate.
+
+Duplicates of one event inside a single consumer process are serialised by an in-process lock per
+`payment_id`, so the second one finds the delivery done and sends nothing. Between several consumer processes
+the row lock only protects the gateway call; a duplicate webhook is possible there (see the windows above).
+
+A gateway decline is a business outcome: status `failed`, webhook is sent, no retry.
+
+## Retry and DLQ
+
+Retryable: webhook failure (non-2xx, timeout, network), gateway unavailable, lost database connection,
+`ConnectionError`, `TimeoutError`. The handler republishes the message to `payments.retry` with
+`x-attempt = n + 1` and `x-last-error`, waits for the confirm, then acks. After `MAX_ATTEMPTS` attempts it
+publishes to `payments.dlx` (`x-attempt`, `x-last-error`) and acks. Anything else (unparsable body, payment
+not found, a bug) is rejected without requeue, and RabbitMQ moves it to `payments.new.dlq` with an `x-death`
+header. The payment keeps its outcome; only the webhook is undelivered.
+
+To look at the DLQ: open `localhost:15672`, Queues, `payments.new.dlq`, Get messages (use "Nack message
+requeue true" so they stay in the queue).
+
+## Concurrency
+
+FastStream's RabbitMQ subscriber has no `max_workers`. Each delivered message gets its own asyncio task, and
+the number in flight is limited by the channel's `prefetch_count`, set from `CONSUMER_PREFETCH`. A handler
+holds a database connection while it calls the gateway, so `DB_POOL_SIZE` must be at least
+`CONSUMER_PREFETCH`; the consumer refuses to start otherwise. Estimate, not a measurement: at 2-5 s per message
+one consumer with prefetch 16 handles about 16 / 3.5, roughly 4.5 payments per second.
+
+## Configuration
+
+Environment variables (field name in upper case).
+
+| variable | default | meaning |
+|---|---|---|
+| `DATABASE_URL` | `postgresql+asyncpg://payments:payments@localhost:5432/payments` | |
+| `RABBITMQ_URL` | `amqp://guest:guest@localhost:5672/` | |
+| `API_KEY` | required | value of `X-API-Key` |
+| `DB_POOL_SIZE` | `20` | SQLAlchemy pool; consumer needs `>= CONSUMER_PREFETCH` |
+| `CONSUMER_PREFETCH` | `16` | messages handled at once by one consumer |
+| `MAX_ATTEMPTS` | `3` | attempts per message, the first included |
+| `RETRY_BASE_DELAY_MS` | `1000` | delay before attempt 2, then doubles |
+| `WEBHOOK_TIMEOUT_S` | `5.0` | |
+| `GATEWAY_MIN_DELAY_S` / `GATEWAY_MAX_DELAY_S` | `2.0` / `5.0` | emulated gateway latency |
+| `GATEWAY_SUCCESS_RATE` | `0.9` | |
+| `GATEWAY_SEED` | unset | seed of the emulator's random generator |
+| `RELAY_POLL_INTERVAL_S` | `0.5` | relay pause when idle or after a failed publish |
+| `RELAY_BATCH_SIZE` | `100` | |
+| `SINK_FAIL_RATE`, `SINK_SEED` | `0`, unset | webhook sink only |
+
+Logs are one JSON object per line on stdout (`ts`, `level`, `event`, fields).
+
+## Tests
+
+```
+uv sync
+uv run pytest            # unit and integration tests; integration needs Docker (testcontainers)
+uv run pytest -m e2e     # end to end; needs: docker compose --profile e2e up -d --build --wait
+uv run ruff check && uv run ruff format --check && uv run ty check && uv run mypy
+```
+
+Markers: `integration` starts PostgreSQL 17 and RabbitMQ 4 containers; `e2e` talks to the running compose
+stack. `uv run pytest` skips `e2e`.
+
+## Load test
+
+Artifacts only; no numbers are published here yet.
+
+```
+SINK_FAIL_RATE=0.3 docker compose --profile loadtest up -d --build --wait
+export LOADTEST_RUN_ID=run1 LOADTEST_KEYS_FILE=keys.jsonl
+uv run locust -f loadtest/locustfile.py --host http://localhost:8000
+# when it is over, wait for the queue to drain, then:
+docker compose logs --no-log-prefix consumer > consumer.log
+DATABASE_URL=postgresql+asyncpg://payments:payments@localhost:5432/payments \
+RABBITMQ_URL=amqp://guest:guest@localhost:5672/ \
+uv run python -m payments.tools.reconcile --run-id run1 --keys-file keys.jsonl \
+  --consumer-log consumer.log --sink-url http://localhost:8080 --timeout-s 120
+```
+
+`locustfile.py` has `UniqueKeyUser` (weight 9, unique key per request) and `DuplicateKeyUser` (weight 1, five
+consecutive requests share one key). `reconcile` waits until the run's payments leave `pending`, then checks
+seven invariants and prints `OK`/`FAIL` for each: payments match accepted keys; one `payment_id` per key and no
+5xx; no `pending`; the outbox is fully published; every payment is delivered or in the DLQ; exactly one
+`gateway_charge` log line per payment; DLQ messages have `x-attempt = MAX_ATTEMPTS` and belong to undelivered
+payments. Take `consumer.log` after the queues drain, or invariant 6 reports payments not yet processed. With a
+sink failing 30% of requests, about 0.3^3 = 2.7% of payments are expected in the DLQ.
+
+## What could be improved
+
+HMAC signature of webhooks; protection against SSRF through `webhook_url`; TTL for idempotency keys; cleaning
+old outbox rows; `LISTEN/NOTIFY` instead of polling in the relay; a gateway with real idempotency.
+
+## What it does not do
+
+No multi-tenancy, users or several API keys (one static key). No metrics or tracing. No real payment gateway.
+Webhooks are neither signed nor restricted to public addresses. Idempotency keys and outbox rows are never
+deleted.

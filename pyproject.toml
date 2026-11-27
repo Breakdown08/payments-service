@@ -1,0 +1,56 @@
+[project]
+name = "payments-service"
+version = "0.1.0"
+description = "Asynchronous payment processing service: outbox, RabbitMQ retry/DLQ, webhooks"
+requires-python = ">=3.14"
+license = "MIT"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "pydantic>=2.9",
+    "pydantic-settings",
+    "sqlalchemy[asyncio]==2.0.58",
+    "asyncpg",
+    "alembic",
+    "faststream[rabbit]>=0.7.9,<0.8",
+    "httpx",
+]
+
+[dependency-groups]
+dev = [
+    "mypy",
+    "ty",
+    "ruff",
+    "pytest",
+    "pytest-asyncio",
+    "testcontainers[postgres,rabbitmq]",
+    "locust",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/payments"]
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ANN"]
+
+[tool.mypy]
+strict = true
+plugins = ["pydantic.mypy"]
+files = ["src", "tests", "loadtest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-m 'not e2e' --strict-markers"
+markers = [
+  "integration: needs Docker (testcontainers: PostgreSQL, RabbitMQ)",
+  "e2e: needs the compose stack running (docker compose --profile e2e up -d --build --wait)",
+]
