@@ -1,5 +1,7 @@
 # payments-service
 
+English | [Русский](README.ru.md)
+
 Asynchronous payment processing. The API accepts a payment and, in the same database transaction, writes an
 event to an outbox table. A relay publishes the event to RabbitMQ. A consumer emulates a payment gateway,
 stores the outcome and sends a webhook to the client. Technical failures are retried through TTL queues;
