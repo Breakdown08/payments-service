@@ -31,6 +31,20 @@ not depend on the number of uvicorn workers, an API restart does not interrupt i
 safe thanks to `SKIP LOCKED`; the API does not depend on RabbitMQ at all. `migrate` makes the schema exist
 before any service starts. `webhook-sink` is a receiver for the end-to-end test and load runs.
 
+## Interpretations of the task
+
+Where the task can be read more than one way, this is the choice made:
+
+- **"3 attempts"** means three in total, the first included: processing, then retries after 1 s and 2 s, then
+  the DLQ (`MAX_ATTEMPTS=3`).
+- **The gateway's "10% error"** is a business decline: status `failed`, the webhook is sent, no retry. A retry
+  cannot fix a declined payment. Technical failures are retried: webhook, gateway unavailable, lost database
+  connection (see Retry and DLQ).
+- **"X-API-Key for all endpoints"** covers the API endpoints (`/api/v1/*`); `/docs` and `/openapi.json` stay
+  open so the schema can be read without a key.
+- **"One consumer"** means one process; the single-webhook guarantee relies on it (see Known limit). Publishing
+  from the outbox is done by a separate `relay`, processing only by the consumer.
+
 ## Quick start
 
 Needs Docker with Compose and, for tests, [uv](https://docs.astral.sh/uv/).
